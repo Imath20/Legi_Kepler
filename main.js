@@ -68,9 +68,11 @@ let lastImpulseTime = 0;
 let lastArea = 0;
 let areaHistory = [];
 
-// trail
+// trail (add point only every so often in sim time to avoid tangles when a small / e large)
 let trail = [];
-const TRAIL_MAX = 1400;
+let lastTrailTime = 0;
+const TRAIL_MAX = 600;
+const TRAIL_TIME_STEP = 0.002; // min sim years between trail points
 
 // plot points for law 3: (x=a^3, y=T^2)
 let points = [];
@@ -96,16 +98,22 @@ function ratioT2a3(){
   return (T*T) / (a*a*a);
 }
 
-// Solve Kepler equation for E with Newton-Raphson
+// Solve Kepler equation for E with Newton-Raphson (robust for high e and near ±π)
 function solveE(M, ecc){
-  // normalize M to [-pi, pi] for stability
   let Mm = ((M + Math.PI) % TAU) - Math.PI;
-  let E = ecc < 0.8 ? Mm : Math.PI; // good-ish start
-  for (let i=0;i<10;i++){
-    const f = E - ecc*Math.sin(E) - Mm;
-    const fp = 1 - ecc*Math.cos(E);
-    E = E - f/fp;
+  // initial guess: first-order E ≈ M + e*sin(M) works well; for e high use Mm
+  let E = ecc < 0.8 ? Mm : Mm + ecc * Math.sin(Mm);
+  const maxIter = ecc >= 0.85 ? 20 : 12;
+  for (let i = 0; i < maxIter; i++) {
+    const f = E - ecc * Math.sin(E) - Mm;
+    let fp = 1 - ecc * Math.cos(E);
+    if (Math.abs(fp) < 1e-6) fp = fp >= 0 ? 1e-6 : -1e-6;
+    const dE = f / fp;
+    E = E - dE;
+    if (Math.abs(dE) < 1e-12) break;
   }
+  // normalize E to [0, 2π] so no jump when M wraps ±π (avoids glitch at "bottom" of ellipse)
+  E = ((E % TAU) + TAU) % TAU;
   return E;
 }
 
@@ -306,6 +314,7 @@ els.pauseBtn.addEventListener("click", ()=>{
 els.resetBtn.addEventListener("click", ()=>{
   t = 0;
   trail = [];
+  lastTrailTime = 0;
   areaHistory = [];
   lastArea = 0;
   lastImpulseTime = 0;
@@ -314,10 +323,11 @@ els.resetBtn.addEventListener("click", ()=>{
 });
 
 els.impulseBtn.addEventListener("click", ()=>{
-  // mark area for last dt window (Δt fixed)
-  const dt = (dtDays / DAYS_PER_YEAR);
+  const T = period();
+  const dtRaw = dtDays / DAYS_PER_YEAR;
+  const dtCapped = Math.min(dtRaw, T * 0.48);
   const t1 = t;
-  const t0 = Math.max(0, t1 - dt);
+  const t0 = Math.max(0, t1 - dtCapped);
   lastArea = sweptArea(t0, t1, 180);
   areaHistory.push(lastArea);
   els.areasLog.textContent = formatAreasLog();
@@ -371,11 +381,12 @@ function drawOrbitAndPlanet(){
   ctx.clearRect(0,0,w,h);
   drawStarfield(w,h,t);
 
-  // coordinate transform: world AU -> pixels
+  // coordinate transform: world AU -> pixels (clamp scale so extreme a doesn't blow up)
   const pad = 80;
-  const scale = Math.min((w-2*pad), (h-2*pad)) / (2*(a*1.2)); // keep within view
-  const cx = w*0.52;
-  const cy = h*0.54;
+  const aView = Math.max(a, 0.2);
+  const scale = Math.min((w - 2 * pad), (h - 2 * pad)) / (2 * (aView * 1.2));
+  const cx = w * 0.52;
+  const cy = h * 0.54;
 
   function W2S(wx, wy){
     return { x: cx + wx*scale, y: cy - wy*scale };
@@ -445,19 +456,24 @@ function drawOrbitAndPlanet(){
   const pos = positionAtTime(t);
   const planet = W2S(pos.x, pos.y);
 
-  // trail
+  // trail: add point only every TRAIL_TIME_STEP (or fraction of period) to avoid dense tangles when a small / e large
   if (els.showTrail.checked){
-    trail.push({x: pos.x, y: pos.y});
-    if (trail.length > TRAIL_MAX) trail.shift();
+    const T = period();
+    const minStep = Math.min(TRAIL_TIME_STEP, T / 120);
+    if (trail.length === 0 || (t - lastTrailTime) >= minStep) {
+      trail.push({ x: pos.x, y: pos.y });
+      lastTrailTime = t;
+      if (trail.length > TRAIL_MAX) trail.shift();
+    }
 
     ctx.save();
     ctx.strokeStyle = "rgba(40,199,193,.18)";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    for (let i=0;i<trail.length;i++){
+    for (let i = 0; i < trail.length; i++) {
       const s = W2S(trail[i].x, trail[i].y);
-      if (i===0) ctx.moveTo(s.x,s.y);
-      else ctx.lineTo(s.x,s.y);
+      if (i === 0) ctx.moveTo(s.x, s.y);
+      else ctx.lineTo(s.x, s.y);
     }
     ctx.stroke();
     ctx.restore();
@@ -483,14 +499,16 @@ function drawOrbitAndPlanet(){
   ctx.stroke();
   ctx.restore();
 
-  // Law II: area swept in last Δt window
+  // Law II: area swept in last Δt window (cap at ~half period so wedge doesn't wrap and tangle when a small / e large)
   if (els.showAreas.checked){
-    const dt = dtDays / DAYS_PER_YEAR;
+    const T = period();
+    const dtRaw = dtDays / DAYS_PER_YEAR;
+    const dtCapped = Math.min(dtRaw, T * 0.48); // max ~half orbit to avoid self-overlapping wedge
     const t1 = t;
-    const t0 = Math.max(0, t1 - dt);
+    const t0 = Math.max(0, t1 - dtCapped);
 
-    // build wedge polygon from positions sampled
-    const steps = 80;
+    const steps = Math.min(80, Math.max(24, Math.ceil(60 * (dtCapped / T))));
+
     ctx.save();
     ctx.fillStyle = "rgba(255,95,138,.18)";
     ctx.strokeStyle = "rgba(255,95,138,.35)";
@@ -499,20 +517,20 @@ function drawOrbitAndPlanet(){
     ctx.beginPath();
     ctx.moveTo(sun.x, sun.y);
 
-    for (let i=0;i<=steps;i++){
-      const ti = t0 + (i/steps)*(t1-t0);
+    for (let i = 0; i <= steps; i++) {
+      const ti = t0 + (i / steps) * (t1 - t0);
       const p = positionAtTime(ti);
-      const s = W2S(p.x, p.y);
-      ctx.lineTo(s.x, s.y);
+      const sc = W2S(p.x, p.y);
+      ctx.lineTo(sc.x, sc.y);
     }
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
     ctx.restore();
 
-    // compute numeric area too (for readout)
     lastArea = sweptArea(t0, t1, 140);
-    drawTextGlow(`Legea II: aria(Δt=${dtDays} zile) ~ constantă`, 18, 62, 14, "left");
+    const daysShown = Math.round(dtCapped * DAYS_PER_YEAR);
+    drawTextGlow(`Legea II: aria(Δt=${daysShown}d) ~ constantă`, 18, 62, 14, "left");
   }
 
   // Law III overlay
